@@ -21,6 +21,9 @@
 #   * A snapshot older than `maze-enable-rollback` still carries an /etc/fstab
 #     that pins subvol=/@. Boot it and systemd mounts you straight back onto @,
 #     so the rollback silently undoes itself.
+#   * A snapshot older than the /.snapshots fstab entry (maze-snapshots before
+#     1.1.0-3) cannot see the snapshot store once booted: snapper is blind
+#     there and --undo has no record to go back with.
 #   * A snapshot from before a kernel update has no modules for the kernel the
 #     ESP will actually boot. The machine comes up without wifi or graphics.
 #     That one is a warning rather than a refusal — sometimes it is exactly
@@ -45,6 +48,11 @@ LEGACY_PREV_DEFAULT=/var/lib/maze/rollback-previous-default   # before 1.1.0-7
 die()  { echo "maze-rollback: $1" >&2; exit 1; }
 note() { echo "  $1"; }
 
+# The store must be its own mount (maze-snapshots-setup's fstab entry), not the
+# directory nested in the running root: only the mounted store is the same
+# place after the reboot, which is where the undo record has to survive.
+store_is_mounted() { findmnt -rn -M "$SNAP_ROOT" >/dev/null 2>&1; }
+
 TARGET=""
 UNDO=0
 YES=0
@@ -52,7 +60,7 @@ for a in "$@"; do
     case "$a" in
         --undo) UNDO=1 ;;
         -y|--yes) YES=1 ;;
-        -h|--help) sed -n '4,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '4,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) die "unknown option '$a'" ;;
         *)
             case "$a" in
@@ -81,7 +89,24 @@ echo
 # somewhere other than the running root means we do not know what a subvol-less
 # mount would even land on. maze-enable-rollback sets up both.
 
-if grep -q 'rootflags=subvol=' /etc/kernel/cmdline 2>/dev/null; then
+# True when any rootflags= on the cmdline carries subvol= or subvolid=, in any
+# position: `rootflags=compress=zstd:1,subvol=/@` pins the root just as much as
+# `rootflags=subvol=/@`, and so does `rootflags=subvolid=256`. Matching only the
+# literal `rootflags=subvol=` let those through, and the rollback then
+# "succeeded" without changing what boots.
+cmdline_pins_root() {  # $1 = cmdline file
+    [ -r "$1" ] || return 1
+    awk '{
+        for (i = 1; i <= NF; i++)
+            if ($i ~ /^rootflags=/) {
+                n = split(substr($i, 11), p, ",")
+                for (j = 1; j <= n; j++)
+                    if (p[j] ~ /^subvol(id)?=/) found = 1
+            }
+    } END { exit !found }' "$1" 2>/dev/null
+}
+
+if cmdline_pins_root /etc/kernel/cmdline; then
     echo "  Rollback is not enabled on this machine."
     echo
     echo "  The kernel command line pins the root subvolume, so changing the"
@@ -103,9 +128,23 @@ def_id="$(btrfs subvolume get-default / 2>/dev/null | awk '{print $2}')"
 if [ "$UNDO" = 1 ]; then
     rec="$PREV_DEFAULT"
     [ -r "$rec" ] || rec="$LEGACY_PREV_DEFAULT"
-    [ -r "$rec" ] || die "no rollback to undo ($PREV_DEFAULT is missing)"
+    if [ ! -r "$rec" ]; then
+        # Without the store mounted the record is invisible even when it
+        # exists, and "nothing to undo" would be the wrong diagnosis.
+        store_is_mounted || die "the snapshot store $SNAP_ROOT is not mounted, so the
+       undo record cannot be read. Mount it (sudo mount $SNAP_ROOT) or run
+       sudo maze-snapshots-setup, then try again"
+        die "no rollback to undo ($PREV_DEFAULT is missing)"
+    fi
     prev="$(cat "$rec")"
     case "$prev" in ''|*[!0-9]*) die "$rec does not contain a subvolume id" ;; esac
+    # The root we left may itself have been a snapshot that snapper's number
+    # cleanup has since deleted. Say that plainly instead of a bare
+    # "set-default failed".
+    btrfs inspect-internal subvolid-resolve "$prev" / >/dev/null 2>&1 \
+        || die "subvolume $prev, the root this would return to, no longer exists
+       (snapper's cleanup may have removed it). Pick a snapshot instead:
+       sudo maze-rollback"
     btrfs subvolume set-default "$prev" / || die "set-default failed"
     got="$(btrfs subvolume get-default / | awk '{print $2}')"
     [ "$got" = "$prev" ] || die "set-default reported success but the default is $got"
@@ -134,8 +173,16 @@ fi
 fstab_is_clean() {   # $1 = snapshot number
     _f="$SNAP_ROOT/$1/snapshot/etc/fstab"
     [ -r "$_f" ] || return 1
-    ! awk '$1 !~ /^#/ && $2 == "/" && $4 ~ /subvol=/ { found = 1 }
+    # subvolid= pins exactly like subvol= (genfstab writes both).
+    ! awk '$1 !~ /^#/ && $2 == "/" && $4 ~ /(^|,)subvol(id)?=/ { found = 1 }
            END { exit !found }' "$_f" 2>/dev/null
+}
+
+fstab_mounts_store() {   # $1 = snapshot number
+    _f="$SNAP_ROOT/$1/snapshot/etc/fstab"
+    [ -r "$_f" ] || return 1
+    awk '$1 !~ /^#/ && ($2 == "/.snapshots" || $2 == "/.snapshots/") { found = 1 }
+         END { exit !found }' "$_f" 2>/dev/null
 }
 
 snapshot_kernels() {  # $1 = snapshot number
@@ -169,7 +216,9 @@ if [ -z "$TARGET" ]; then
     echo
     echo "  Snapshots taken before rollback was enabled cannot be used: they"
     echo "  still carry an /etc/fstab that pins the root subvolume, and booting"
-    echo "  one puts you straight back where you started. This tool checks."
+    echo "  one puts you straight back where you started. The same goes for"
+    echo "  snapshots whose /etc/fstab does not mount /.snapshots. The list"
+    echo "  shows them all; this tool checks the one you pick."
     echo
     exit 0
 fi
@@ -183,8 +232,12 @@ note "target:  snapshot $TARGET"
 # Read the snapshot's own metadata rather than parsing `snapper list`: that
 # table is drawn with box characters, its column order has changed between
 # snapper releases, and it is meant for people, not for scripts.
+# info.xml is XML, so undo its five entities (&amp; last, or "&amp;quot;"
+# would turn into a quote instead of the literal "&quot;").
 desc="$(sed -n 's|.*<description>\(.*\)</description>.*|\1|p' \
-        "$SNAP_ROOT/$TARGET/info.xml" 2>/dev/null | head -n 1)"
+        "$SNAP_ROOT/$TARGET/info.xml" 2>/dev/null | head -n 1 \
+        | sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&quot;/"/g' \
+              -e "s/&apos;/'/g" -e 's/&amp;/\&/g')"
 [ -n "$desc" ] && note "         $desc"
 
 if ! fstab_is_clean "$TARGET"; then
@@ -200,6 +253,27 @@ if ! fstab_is_clean "$TARGET"; then
     exit 1
 fi
 note "fstab:   clean (does not pin the root subvolume)"
+
+if ! fstab_mounts_store "$TARGET"; then
+    echo
+    echo "  REFUSED: snapshot $TARGET has no /.snapshots line in its /etc/fstab."
+    echo
+    echo "  It was taken before maze-snapshots mounted the snapshot store"
+    echo "  explicitly. Booted, it would see an empty /.snapshots: snapper would"
+    echo "  list nothing, new snapshots would fail, and 'maze-rollback --undo'"
+    echo "  would find no record to take you back with."
+    echo
+    echo "  Snapshots taken after that point are fine."
+    echo
+    exit 1
+fi
+note "fstab:   mounts the snapshot store (snapper and --undo keep working)"
+
+# Checked before anything is written: the undo record goes into the store, and
+# it only survives the reboot if the store is the mounted subvolume.
+store_is_mounted || die "the snapshot store $SNAP_ROOT is not mounted on its own.
+       The undo record would not survive the reboot. Run
+       sudo maze-snapshots-setup (it adds the fstab entry), then try again"
 
 # The ESP is not snapshotted, so the kernel that boots is the one on the ESP
 # now — the snapshot only supplies its modules. That is the kernel recorded in
@@ -235,6 +309,19 @@ echo
 echo "  This will make snapshot $TARGET the system that boots. Your current"
 echo "  root is kept — snapper takes a read-only copy of it first, and"
 echo "  'sudo maze-rollback --undo' puts it back."
+# A root that is itself a rollback snapshot is snapper's to clean up: the
+# number cleanup deletes it once enough newer snapshots exist, and --undo
+# can only return to a subvolume that still exists.
+cur_path="$(findmnt -no OPTIONS / 2>/dev/null | tr ',' '\n' \
+            | sed -n 's/^subvol=//p' | head -n 1)"
+case "$cur_path" in
+    */.snapshots/*/snapshot|.snapshots/*/snapshot)
+        echo
+        echo "  Note: the running root ($cur_path) is itself a snapshot."
+        echo "  snapper's number cleanup will delete it eventually, and --undo"
+        echo "  only works while it still exists."
+        ;;
+esac
 if [ "$warn_modules" = 1 ]; then
     echo
     echo "  Because the boot partition is not part of a snapshot, the machine"

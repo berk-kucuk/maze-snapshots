@@ -20,7 +20,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --install) INSTALL=1 ;;
     --repo) REPO="${2:?--repo needs a directory}"; shift ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "build.sh: unknown option '$1'" >&2; exit 2 ;;
   esac
   shift
@@ -29,7 +29,11 @@ done
 echo ">> building maze-snapshots with makepkg…"
 makepkg -f --nodeps
 
-PKGFILE=$(ls -t maze-snapshots-*.pkg.tar.* 2>/dev/null | head -1 || true)
+# The package makepkg just built, by name (not "newest file matching a glob",
+# which could pick a .sig or an older build with a fresher mtime).
+PKGFILE=$(makepkg --packagelist 2>/dev/null | grep -v -- '-debug-' | head -1 || true)
+PKGFILE="${PKGFILE##*/}"
+[ -f "$PKGFILE" ] || PKGFILE=""
 [ -n "$PKGFILE" ] || { echo "build.sh: no package produced" >&2; exit 1; }
 echo ">> built: $PKGFILE"
 

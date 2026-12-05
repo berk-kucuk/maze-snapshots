@@ -83,8 +83,29 @@ cur_path="$(findmnt -no OPTIONS / | tr ',' '\n' | sed -n 's/^subvol=//p')"
 [ -n "$cur_id" ] || die "could not read the current subvolid of /"
 
 def_id="$(btrfs subvolume get-default / 2>/dev/null | awk '{print $2}')"
+
+# A pin is subvol= OR subvolid=, anywhere inside rootflags= on the cmdline and
+# anywhere in the options field of fstab's / line. genfstab writes
+# `subvolid=256,subvol=/@`; matching only `subvol=` used to strip that to
+# `subvolid=256` — still a pin — and then report "Already set up".
+cmdline_pins_root() {  # $1 = cmdline file
+    [ -r "$1" ] || return 1
+    awk '{
+        for (i = 1; i <= NF; i++)
+            if ($i ~ /^rootflags=/) {
+                n = split(substr($i, 11), p, ",")
+                for (j = 1; j <= n; j++)
+                    if (p[j] ~ /^subvol(id)?=/) found = 1
+            }
+    } END { exit !found }' "$1" 2>/dev/null
+}
+fstab_line_pins() {  # $1 = fstab file, $2 = line number
+    awk -v ln="$2" 'NR == ln && $4 ~ /(^|,)subvol(id)?=/ { found = 1 }
+                    END { exit !found }' "$1" 2>/dev/null
+}
+
 has_flag=0
-grep -q 'rootflags=[^ ]*subvol=' "$CMDLINE" 2>/dev/null && has_flag=1
+cmdline_pins_root "$CMDLINE" && has_flag=1
 
 echo "maze-enable-rollback"
 echo
@@ -92,7 +113,7 @@ note "root subvolume:      $cur_path (id $cur_id)"
 note "btrfs default:       ${def_id:-unknown}"
 fstab_line="$(awk '$1 !~ /^#/ && $2=="/" {print NR; exit}' "$FSTAB" 2>/dev/null)"
 fstab_pins=0
-if [ -n "$fstab_line" ] && sed -n "${fstab_line}p" "$FSTAB" | grep -q 'subvol='; then
+if [ -n "$fstab_line" ] && fstab_line_pins "$FSTAB" "$fstab_line"; then
     fstab_pins=1
 fi
 
@@ -147,11 +168,70 @@ rebuild_and_check() {
 # --- undo -------------------------------------------------------------------
 
 if [ "$UNDO" = 1 ]; then
+    # Put back ONLY the pins, not the whole files. Both files change after
+    # --apply (maze-snapshots-setup appends the /.snapshots entry to fstab,
+    # driver tools add cmdline parameters), and copying the old file over them
+    # silently threw those changes away.
     [ -r "$BACKUP" ] || die "no backup at $BACKUP — nothing to undo"
-    cp -f "$BACKUP" "$CMDLINE" || die "could not restore $CMDLINE"
-    note "restored $CMDLINE from $BACKUP"
+    [ -r "$CMDLINE" ] || die "$CMDLINE is missing — nothing to put the pin back into"
+
+    # The rootflags= token from before --apply, if it pinned anything.
+    old_rf="$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^rootflags=/) { print $i; exit } }' \
+              "$BACKUP" 2>/dev/null)"
+    case ",${old_rf#rootflags=}," in
+        *,subvol=*|*,subvolid=*) ;;
+        *) old_rf="" ;;
+    esac
+
+    if [ -n "$old_rf" ]; then
+        tmp="$CMDLINE.maze-new"
+        # Replace the current rootflags= in place; with none left (apply drops
+        # it when subvol was all it held), add it right after root=.
+        # ENVIRON, not -v: awk -v interprets backslash escapes in the value.
+        MAZE_RF="$old_rf" awk '{
+            rf = ENVIRON["MAZE_RF"]
+            out = ""; done = 0
+            for (i = 1; i <= NF; i++) {
+                t = $i
+                if (t ~ /^rootflags=/) { if (done) continue; t = rf; done = 1 }
+                out = (out == "" ? t : out " " t)
+                if (!done && t ~ /^root=/) { out = out " " rf; done = 1 }
+            }
+            if (!done) out = (out == "" ? rf : out " " rf)
+            print out
+        }' "$CMDLINE" > "$tmp" || { rm -f "$tmp"; die "could not rewrite $CMDLINE"; }
+        cmdline_pins_root "$tmp" \
+            || { rm -f "$tmp"; die "the pin did not make it into the new cmdline — $CMDLINE untouched"; }
+        mv -f "$tmp" "$CMDLINE" || die "could not write $CMDLINE"
+        note "put '$old_rf' back into $CMDLINE"
+    else
+        note "$CMDLINE had no subvol pin before --apply — left as it is"
+    fi
+
     if [ -r "$FSTAB_BACKUP" ]; then
-        cp -f "$FSTAB_BACKUP" "$FSTAB" && note "restored $FSTAB from $FSTAB_BACKUP"
+        old_root_line="$(awk '$1 !~ /^#/ && $2 == "/" { print; exit }' "$FSTAB_BACKUP")"
+        old_ln="$(awk '$1 !~ /^#/ && $2 == "/" { print NR; exit }' "$FSTAB_BACKUP")"
+        if [ -z "$old_root_line" ]; then
+            echo "  WARNING: $FSTAB_BACKUP has no / line — $FSTAB left as it is" >&2
+        elif ! fstab_line_pins "$FSTAB_BACKUP" "$old_ln"; then
+            note "$FSTAB had no subvol pin before --apply — left as it is"
+        elif [ -z "$fstab_line" ]; then
+            echo "  WARNING: $FSTAB has no / line to put the pin back into" >&2
+        else
+            ftmp="$FSTAB.maze-new"
+            # ENVIRON, not -v: fstab escapes spaces as \040, and awk -v would
+            # turn that into a real space and break the line.
+            MAZE_LINE="$old_root_line" awk -v ln="$fstab_line" \
+                'NR == ln { print ENVIRON["MAZE_LINE"]; next } { print }' "$FSTAB" > "$ftmp" \
+                || { rm -f "$ftmp"; die "could not rewrite $FSTAB"; }
+            mv -f "$ftmp" "$FSTAB" || die "could not write $FSTAB"
+            note "put the / line back into $FSTAB: $old_root_line"
+        fi
+    fi
+
+    if [ "$REBUILD" = 0 ]; then
+        note "Done (no rebuild requested: the caller builds the UKI from the restored cmdline)."
+        exit 0
     fi
     rebuild_and_check
     exit $?
@@ -170,19 +250,22 @@ if [ "$has_flag" = 0 ] && [ "$fstab_pins" = 0 ]; then
          btrfs subvolume set-default $cur_id /"
 fi
 
+
 # --- dry run ----------------------------------------------------------------
 
 if [ "$APPLY" = 0 ]; then
     echo "Would do:"
     note "1. btrfs subvolume set-default $cur_id /      (default -> the root that boots now)"
-    note "2. remove 'rootflags=subvol=$cur_path' from $CMDLINE"
+    note "2. verify a subvol-less mount really lands on a root (before touching the cmdline)"
+    [ "$has_flag" = 1 ] && \
+        note "3. remove subvol=/subvolid= from rootflags= in $CMDLINE"
     [ "$fstab_pins" = 1 ] && \
-        note "2b. remove 'subvol=' from the / line of $FSTAB (line $fstab_line)"
-    note "3. rebuild + re-sign the UKI for every installed kernel"
-    note "4. verify a subvol-less mount really lands on a root (before touching the cmdline)"
+        note "3b. remove subvol=/subvolid= from the / line of $FSTAB (line $fstab_line)"
+    note "4. rebuild + re-sign the UKI for every installed kernel"
     note "5. verify with maze-boot-check"
     echo
     note "Backup of the current cmdline goes to $BACKUP"
+    [ "$fstab_pins" = 1 ] && note "Backup of the current fstab goes to $FSTAB_BACKUP"
     note "Re-run with --apply to do it. Undo any time with --undo."
     echo
     note "After applying, REBOOT ONCE deliberately to confirm before relying on it."
@@ -208,15 +291,22 @@ note "checking that a subvol-less mount resolves to a real root…"
 if default_mounts_a_root; then
     note "verified: the default subvolume has /usr, /etc and an init"
 else
-    btrfs subvolume set-default "$def_id" / 2>/dev/null || true
-    die "a subvol-less mount does NOT land on a usable root. The default was put
-       back to $def_id and NOTHING was changed. Removing the cmdline pin would
-       have left this machine unbootable."
+    if [ -n "$def_id" ]; then
+        btrfs subvolume set-default "$def_id" / 2>/dev/null || true
+        _was="The default was put back to $def_id and"
+    else
+        _was="The previous default could not be read, so it stays at $cur_id
+       (harmless while the pins stay), and"
+    fi
+    die "a subvol-less mount does NOT land on a usable root. $_was
+       NOTHING else was changed. Removing the cmdline pin would have left this
+       machine unbootable."
 fi
 
-mkdir -p "$(dirname "$BACKUP")" 2>/dev/null || true
-cp -f "$CMDLINE" "$BACKUP" || die "could not back up $CMDLINE"
-note "backed up cmdline to $BACKUP"
+# Both new files are written and checked BEFORE either one is replaced, so a
+# failure at any point here leaves the cmdline and fstab exactly as they were.
+# (Previously the cmdline was already swapped when the fstab backup or rewrite
+# could still fail.)
 
 # Remove only the subvol= part of rootflags. Other rootflags (compress, ssd…)
 # are deliberately preserved: they are not what pins the subvolume.
@@ -242,19 +332,16 @@ awk '{
         out = (out == "" ? t : out " " t)
     }
     print out
-}' "$CMDLINE" > "$tmp" || die "could not rewrite the cmdline"
+}' "$CMDLINE" > "$tmp" || { rm -f "$tmp"; die "could not rewrite the cmdline"; }
 
-if grep -q 'subvol=' "$tmp"; then
+if cmdline_pins_root "$tmp"; then
     rm -f "$tmp"
-    die "a subvol= reference survived the rewrite — aborting, cmdline untouched"
+    die "a subvol=/subvolid= pin survived the rewrite — aborting, nothing changed"
 fi
-if ! grep -q 'root=' "$tmp"; then
+if ! grep -Eq '(^|[[:space:]])root=' "$tmp"; then
     rm -f "$tmp"
-    die "the rewritten cmdline has no root= — aborting, cmdline untouched"
+    die "the rewritten cmdline has no root= — aborting, nothing changed"
 fi
-
-mv -f "$tmp" "$CMDLINE"
-note "new cmdline: $(cat "$CMDLINE")"
 
 # fstab pins the subvolume a SECOND time, and missing it makes the whole change
 # pointless: the initramfs would mount the rolled-back snapshot, then systemd's
@@ -263,28 +350,60 @@ note "new cmdline: $(cat "$CMDLINE")"
 #
 # Only the / line is touched. /home, /var/cache, /var/log and /swap keep their
 # subvol= — those are separate subvolumes that do not move with a rollback.
+ftmp="$FSTAB.maze-new"
 if [ "$fstab_pins" = 1 ]; then
-    cp -f "$FSTAB" "$FSTAB_BACKUP" || die "could not back up $FSTAB"
-    note "backed up fstab to $FSTAB_BACKUP"
-    ftmp="$FSTAB.maze-new"
+    # Rebuild only the options field (field 4) without subvol=/subvolid=, and
+    # splice it back at its own position so the line keeps its spacing.
     awk -v ln="$fstab_line" '
         NR == ln {
-            n = gsub(/subvol=[^,[:space:]]*,/, "")
-            if (n == 0) gsub(/,subvol=[^,[:space:]]*/, "")
-            if (n == 0) gsub(/subvol=[^,[:space:]]*/, "defaults")
+            n = split($4, p, ",")
+            keep = ""
+            for (j = 1; j <= n; j++)
+                if (p[j] !~ /^subvol(id)?=/)
+                    keep = (keep == "" ? p[j] : keep "," p[j])
+            if (keep == "") keep = "defaults"
+            if (match($0, /^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/)) {
+                head = substr($0, 1, RLENGTH)
+                $0 = head keep substr($0, RLENGTH + length($4) + 1)
+            } else {
+                $4 = keep
+            }
         }
         { print }
-    ' "$FSTAB" > "$ftmp" || die "could not rewrite $FSTAB"
+    ' "$FSTAB" > "$ftmp" || { rm -f "$tmp" "$ftmp"; die "could not rewrite $FSTAB"; }
 
-    if sed -n "${fstab_line}p" "$ftmp" | grep -q 'subvol='; then
-        rm -f "$ftmp"; cp -f "$BACKUP" "$CMDLINE"
-        die "subvol= survived the fstab rewrite — reverted, nothing changed"
+    if fstab_line_pins "$ftmp" "$fstab_line"; then
+        rm -f "$tmp" "$ftmp"
+        die "a subvol=/subvolid= pin survived the fstab rewrite — aborting, nothing changed"
     fi
-    if [ "$(awk -v ln="$fstab_line" 'NR==ln{print $2}' "$ftmp")" != "/" ]; then
-        rm -f "$ftmp"; cp -f "$BACKUP" "$CMDLINE"
-        die "the rewritten fstab line is no longer the / entry — reverted"
+    if [ "$(awk -v ln="$fstab_line" 'NR==ln{print $2}' "$ftmp")" != "/" ] \
+       || [ "$(wc -l < "$ftmp")" != "$(wc -l < "$FSTAB")" ]; then
+        rm -f "$tmp" "$ftmp"
+        die "the rewritten fstab is not the same file with one line changed — aborting, nothing changed"
     fi
-    mv -f "$ftmp" "$FSTAB"
+fi
+
+mkdir -p "$(dirname "$BACKUP")" 2>/dev/null || true
+cp -f "$CMDLINE" "$BACKUP" || { rm -f "$tmp" "$ftmp"; die "could not back up $CMDLINE — nothing changed"; }
+note "backed up cmdline to $BACKUP"
+if [ "$fstab_pins" = 1 ]; then
+    cp -f "$FSTAB" "$FSTAB_BACKUP" || { rm -f "$tmp" "$ftmp"; die "could not back up $FSTAB — nothing changed"; }
+    note "backed up fstab to $FSTAB_BACKUP"
+else
+    # A backup left by an earlier run must not be restored later: --undo and
+    # the revert below would put back a / line this run never touched.
+    rm -f "$FSTAB_BACKUP"
+fi
+
+mv -f "$tmp" "$CMDLINE" || { rm -f "$ftmp"; die "could not write $CMDLINE — nothing changed"; }
+note "new cmdline: $(cat "$CMDLINE")"
+FSTAB_CHANGED=0
+if [ "$fstab_pins" = 1 ]; then
+    if ! mv -f "$ftmp" "$FSTAB"; then
+        cp -f "$BACKUP" "$CMDLINE"
+        die "could not write $FSTAB — the cmdline was put back, nothing changed"
+    fi
+    FSTAB_CHANGED=1
     note "new fstab / line: $(sed -n "${fstab_line}p" "$FSTAB")"
 fi
 echo
@@ -306,7 +425,9 @@ fi
 echo
 echo "maze-enable-rollback: the rebuild or the boot-chain check reported problems." >&2
 echo "maze-enable-rollback: restoring the previous cmdline and rebuilding from it." >&2
+# Whole-file restores are right HERE (and only here): nothing else has touched
+# either file since this run backed them up a moment ago.
 cp -f "$BACKUP" "$CMDLINE"
-[ -r "$FSTAB_BACKUP" ] && cp -f "$FSTAB_BACKUP" "$FSTAB"
+[ "$FSTAB_CHANGED" = 1 ] && cp -f "$FSTAB_BACKUP" "$FSTAB"
 rebuild_and_check
 die "reverted — this machine still boots the way it did before"

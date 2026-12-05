@@ -48,8 +48,17 @@ post_upgrade() {
     _announce
 }
 
+pre_remove() {
+    # The unit file goes away with the package; disabling it first keeps a
+    # dangling multi-user.target.wants symlink from being left behind.
+    # snapper-cleanup.timer is snapper's own unit and is left to snapper.
+    systemctl disable maze-snapshots-setup.service >/dev/null 2>&1 || true
+}
+
 post_remove() {
     systemctl daemon-reload >/dev/null 2>&1 || true
     echo ">> maze-snapshots: REMOVED. Existing snapshots are kept; new pacman"
     echo ">>   transactions are no longer snapshotted."
+    echo ">>   The '/.snapshots' line it added to /etc/fstab is left in place"
+    echo ">>   (it is marked nofail); delete it by hand if you no longer want it."
 }

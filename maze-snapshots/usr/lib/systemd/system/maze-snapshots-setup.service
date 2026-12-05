@@ -1,8 +1,11 @@
 [Unit]
-Description=Create the Maze snapper configuration for / (once)
-# Skips itself entirely once the configuration exists, so this costs nothing on
-# every boot after the first.
-ConditionPathExists=!/etc/snapper/configs/root
+Description=Set up Maze snapper snapshots for / (config, /.snapshots mount)
+# Runs at EVERY boot, deliberately. Creating the config is only its first job:
+# it also adds the /.snapshots fstab entry and turns snapper's timeline timer
+# back off, and those must keep reaching machines whose config already exists.
+# (It used to skip itself once /etc/snapper/configs/root existed, so a failed
+# first attempt at those jobs was never retried at boot.) Every job is
+# idempotent and returns at once when there is nothing to do.
 After=local-fs.target
 Wants=local-fs.target
 

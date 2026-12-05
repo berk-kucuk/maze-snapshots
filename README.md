@@ -7,9 +7,9 @@ and adds the rollback tooling:
 
 | Command | What it does |
 |---|---|
-| `maze-rollback` | Lists the snapshots you can go back to and rolls back to one; refuses snapshots that would not actually take effect. Reboot to apply. |
-| `maze-enable-rollback` | Switches root to the btrfs default subvolume, the boot setup rollback needs (done by the installer on new Maze installs). |
-| `maze-snapshots-setup` | Creates the snapper configuration on the installed system (run once by `maze-snapshots-setup.service`). |
+| `maze-rollback` | Lists the snapshots and rolls back to the one you pick, after checking that it would actually take effect (its fstab must not pin the root subvolume and must mount `/.snapshots`). Reboot to apply; `maze-rollback --undo` returns to the root you left. |
+| `maze-enable-rollback` | Switches root to the btrfs default subvolume, the boot setup rollback needs (done by the installer on new Maze installs). `--apply` to do it, `--undo` to put the pin back. |
+| `maze-snapshots-setup` | Creates the snapper configuration on the installed system and mounts the snapshot store at `/.snapshots` through fstab (run at every boot by `maze-snapshots-setup.service`; it does nothing once everything is in place). |
 
 snapper's hourly timeline is deliberately **not** enabled; turn it on with
 `sudo snapper -c root set-config TIMELINE_CREATE=yes` if you want it.
