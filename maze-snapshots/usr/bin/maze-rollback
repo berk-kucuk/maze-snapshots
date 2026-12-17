@@ -277,14 +277,16 @@ store_is_mounted || die "the snapshot store $SNAP_ROOT is not mounted on its own
 
 # The ESP is not snapshotted, so the kernel that boots is the one on the ESP
 # now — the snapshot only supplies its modules. That is the kernel recorded in
-# grubx64.efi.maze-kver by maze-sb-sign, NOT necessarily `uname -r`: after a
+# EFI/maze/default-kernel (maze-secureboot >= 3.0) or grubx64.efi.maze-kver
+# (before) by maze-sb-sign, NOT necessarily `uname -r`: after a
 # kernel update without a reboot the two differ, and checking the running one
 # would approve a snapshot that has no modules for the kernel about to boot.
 boot_kver() {
     _esp="$(bootctl --print-esp-path 2>/dev/null || true)"
     for _e in "$_esp" /efi /boot; do
-        [ -n "$_e" ] && [ -r "$_e/EFI/BOOT/grubx64.efi.maze-kver" ] || continue
-        _k="$(tr -d '[:space:]' < "$_e/EFI/BOOT/grubx64.efi.maze-kver" 2>/dev/null)"
+        [ -n "$_e" ] || continue
+        _k="$(tr -d '[:space:]' < "$_e/EFI/maze/default-kernel" 2>/dev/null)"
+        [ -n "$_k" ] || _k="$(tr -d '[:space:]' < "$_e/EFI/BOOT/grubx64.efi.maze-kver" 2>/dev/null)"
         [ -n "$_k" ] && { printf '%s\n' "$_k"; return 0; }
     done
     uname -r
